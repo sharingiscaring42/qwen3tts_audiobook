@@ -17,12 +17,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from asr.asr_client import resolve_asr_base_url, transcribe_files, write_transcripts
 from client.book_audio_concat import build_concat_list
 from client.book_extract import extract_book, write_extract_json, write_summary_txt
 from client.utils import CARD_SETTINGS, card_defaults, load_env, read_audio_b64, read_text_file, split_text
 
 OUTPUT_BOOK = ROOT / "output" / "book"
 OUTPUT_TEXT = ROOT / "output" / "text"
+OUTPUT_ASR = ROOT / "output" / "asr"
+
+ASR_LANGUAGES = [
+    "Auto", "English", "French", "Chinese", "German", "Spanish", "Portuguese",
+    "Italian", "Japanese", "Korean", "Russian", "Arabic", "Dutch", "Polish",
+    "Turkish", "Hindi", "Indonesian", "Vietnamese", "Thai", "Swedish",
+]
 
 CUSTOM_CSS = """
 :root {
@@ -506,6 +514,63 @@ def run_book_generation(
     return "\n".join(details), str(final_audio), str(final_audio)
 
 
+def run_asr_workflow(
+    audio_files: list[str] | None,
+    language: str,
+    endpoint_override: str,
+    chunk_seconds: int,
+    batch_size: int,
+    max_new_tokens: int,
+    context: str,
+    compress: bool,
+    output_name: str,
+):
+    if not audio_files:
+        raise gr.Error("Upload at least one audio file.")
+
+    files = [Path(f) for f in audio_files]
+    env_data = load_env(str(ROOT / ".env"))
+    try:
+        base_url = resolve_asr_base_url(env_data, endpoint_override)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+    run_name = sanitize_name(output_name) if (output_name or "").strip() else sanitize_name(files[0].stem, "asr_run")
+    output_dir = OUTPUT_ASR / run_name
+
+    logs: list[str] = [f"endpoint={base_url}", f"files={len(files)} language={language}"]
+    try:
+        result = transcribe_files(
+            base_url,
+            files,
+            language=language,
+            chunk_seconds=int(chunk_seconds),
+            batch_size=int(batch_size),
+            max_new_tokens=int(max_new_tokens),
+            context=context or "",
+            compress=bool(compress),
+            log=logs.append,
+        )
+        written = write_transcripts(result, files, output_dir, log=logs.append)
+    except Exception as exc:
+        raise gr.Error(str(exc)) from exc
+
+    sections = []
+    for path, item in zip(files, result.get("results", [])):
+        header = f"===== {path.name} [{item.get('language', '?')}] ====="
+        sections.append(f"{header}\n{item.get('text', '')}")
+    combined_text = "\n\n".join(sections)
+
+    total_audio = float(result.get("total_audio_seconds", 0.0))
+    processing = float(result.get("processing_seconds", 0.0))
+    logs.append(f"total_audio={total_audio / 60:.1f}min gpu_processing={processing:.1f}s")
+    if processing > 0:
+        logs.append(f"gpu_speed={total_audio / processing:.1f}x realtime")
+    logs.append(f"saved={output_dir}")
+
+    return combined_text, [str(p) for p in written], "\n".join(logs)
+
+
 def run_concat_only(intermediary_dir: str, basename: str, output_format: str, bitrate: str):
     if not intermediary_dir:
         raise gr.Error("Provide intermediary audio directory.")
@@ -632,6 +697,45 @@ def build_ui() -> gr.Blocks:
 
                 extract_json_state = gr.State("")
 
+            with gr.Tab("Workflow: transcribe_audio (ASR)"):
+                gr.Markdown("### Audio -> Text (Qwen3-ASR-1.7B on Modal)")
+                gr.Markdown(
+                    "Long files (30-60+ min) are compressed locally to 16k mono opus, "
+                    "sent as one async job, chunked at quiet boundaries and batched on the GPU."
+                )
+                with gr.Row():
+                    with gr.Column(scale=6):
+                        asr_files = gr.File(
+                            file_count="multiple",
+                            file_types=["audio", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".webm", ".mp4"],
+                            label="Audio file(s)",
+                        )
+                        asr_context = gr.Textbox(
+                            label="Context (optional)",
+                            placeholder="Names, jargon or topic hints to bias the transcription...",
+                            lines=2,
+                        )
+                    with gr.Column(scale=4):
+                        asr_language = gr.Dropdown(choices=ASR_LANGUAGES, value="Auto", label="Language")
+                        asr_endpoint_override = gr.Textbox(
+                            label="ASR endpoint override",
+                            placeholder="Optional base URL (leave blank to use ASR_ENDPOINT_URL from .env)",
+                        )
+                        with gr.Row():
+                            asr_chunk_seconds = gr.Number(value=300, precision=0, label="Chunk seconds")
+                            asr_batch_size = gr.Number(value=8, precision=0, label="Batch size")
+                            asr_max_new_tokens = gr.Number(value=2048, precision=0, label="Max new tokens")
+                        with gr.Row():
+                            asr_compress = gr.Checkbox(value=True, label="Compress upload (16k mono opus)")
+                            asr_output_name = gr.Textbox(label="Output name", placeholder="defaults to first file name")
+                        asr_run_btn = gr.Button("Transcribe", variant="primary")
+
+                gr.Markdown("### Result")
+                asr_text_output = gr.Textbox(label="Transcript", lines=16, interactive=False)
+                with gr.Row():
+                    asr_downloads = gr.Files(label="Download transcripts (.txt)")
+                    asr_log = gr.Textbox(label="Run log", lines=8, interactive=False)
+
         card.change(
             on_card_or_lang_change,
             inputs=[card, language],
@@ -712,6 +816,22 @@ def build_ui() -> gr.Blocks:
             run_concat_only,
             inputs=[concat_dir, concat_base, concat_format, concat_bitrate],
             outputs=[concat_player, concat_download, concat_log],
+        )
+
+        asr_run_btn.click(
+            run_asr_workflow,
+            inputs=[
+                asr_files,
+                asr_language,
+                asr_endpoint_override,
+                asr_chunk_seconds,
+                asr_batch_size,
+                asr_max_new_tokens,
+                asr_context,
+                asr_compress,
+                asr_output_name,
+            ],
+            outputs=[asr_text_output, asr_downloads, asr_log],
         )
 
     return demo

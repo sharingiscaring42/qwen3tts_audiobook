@@ -20,21 +20,127 @@ def probe_duration(path: Path) -> float:
     return float(result.stdout.strip())
 
 
-def build_concat_list(input_dir: str, basename: str, output_path: str) -> int:
-    files = []
-    for path in sorted(Path(input_dir).glob(f"{basename}_*.wav"), key=lambda p: int(p.stem.split("_")[-1])):
-        files.append(path)
+def write_concat_list(files, list_path) -> int:
+    """Write an ffmpeg concat list for *files* (ordered), trimming each tail."""
+    files = list(files)
     if not files:
         raise FileNotFoundError("No WAV files found to concatenate")
-
-    with open(output_path, "w") as f:
+    with open(list_path, "w") as f:
         for path in files:
-            duration = probe_duration(path)
+            duration = probe_duration(Path(path))
             outpoint = max(0.0, duration - TRIM_TAIL_SECONDS)
-            f.write(f"file '{path.resolve()}'\n")
+            f.write(f"file '{Path(path).resolve()}'\n")
             f.write(f"outpoint {outpoint:.6f}\n")
-
     return len(files)
+
+
+def build_concat_list(input_dir: str, basename: str, output_path: str) -> int:
+    files = sorted(
+        Path(input_dir).glob(f"{basename}_*.wav"),
+        key=lambda p: int(p.stem.split("_")[-1]),
+    )
+    return write_concat_list(files, output_path)
+
+
+def concat_files(files, output_path, fmt: str = "ogg", bitrate: str = "48k") -> int:
+    """Fuse an explicit ordered list of WAV *files* into *output_path*."""
+    files = list(files)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    concat_list = output_path.parent / f".{output_path.stem}_concat_list.txt"
+    count = write_concat_list(files, concat_list)
+    codec = "libopus" if fmt == "ogg" else "aac"
+    command = [
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-c:a", codec, "-b:a", bitrate, str(output_path),
+    ]
+    subprocess.run(command, check=True)
+    return count
+
+
+def concatenate(input_dir, basename: str, output_path, fmt: str = "ogg", bitrate: str = "48k") -> int:
+    """Concatenate + trim + transcode the WAV chunks in *input_dir* into *output_path*.
+
+    Reusable helper shared by this CLI and the batch text/book clients. Returns
+    the number of chunks fused.
+    """
+    input_dir = Path(input_dir)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    concat_list = input_dir / "concat_list.txt"
+    count = build_concat_list(str(input_dir), basename, str(concat_list))
+    print(f"Found {count} chunks")
+    print(f"Trimming last {TRIM_TAIL_SECONDS:.3f}s of each chunk")
+
+    codec = "libopus" if fmt == "ogg" else "aac"
+    command = [
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-c:a", codec, "-b:a", bitrate, str(output_path),
+    ]
+    print("Running:", " ".join(command))
+    subprocess.run(command, check=True)
+    return count
+
+
+def _escape_ffmeta(value: str) -> str:
+    out = value
+    for ch in ("\\", "=", ";", "#"):
+        out = out.replace(ch, "\\" + ch)
+    return out.replace("\n", " ").replace("\r", " ")
+
+
+def concat_with_chapters(chapter_groups, output_path, bitrate: str = "64k"):
+    """Fuse ALL chunks into one file with embedded chapter markers.
+
+    *chapter_groups* is an ordered list of ``(title, [wav_paths])``. Chapter
+    start/end times are computed from the real per-chunk durations (minus the
+    tail trim). Output is AAC in an ``.m4b`` container — the de-facto audiobook
+    format with the most universal chapter-marker support.
+
+    Returns ``(num_chunks_fused, num_chapters)``.
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    all_files = []
+    chapters = []  # (title, start_ms, end_ms)
+    cursor_ms = 0
+    for title, files in chapter_groups:
+        files = [Path(f) for f in files if Path(f).exists()]
+        if not files:
+            continue
+        start_ms = cursor_ms
+        for f in files:
+            eff = max(0.0, probe_duration(f) - TRIM_TAIL_SECONDS)
+            cursor_ms += int(round(eff * 1000))
+            all_files.append(f)
+        chapters.append((title, start_ms, cursor_ms))
+
+    if not all_files:
+        raise FileNotFoundError("No WAV files found to concatenate")
+
+    concat_list = output_path.parent / f".{output_path.stem}_concat_list.txt"
+    write_concat_list(all_files, concat_list)
+
+    meta_path = output_path.parent / f".{output_path.stem}_chapters.ffmeta"
+    with open(meta_path, "w") as m:
+        m.write(";FFMETADATA1\n")
+        for title, start_ms, end_ms in chapters:
+            m.write("[CHAPTER]\nTIMEBASE=1/1000\n")
+            m.write(f"START={start_ms}\nEND={end_ms}\n")
+            m.write(f"title={_escape_ffmeta(title)}\n")
+
+    command = [
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-i", str(meta_path),
+        "-map", "0:a", "-map_metadata", "1", "-map_chapters", "1",
+        "-c:a", "aac", "-b:a", bitrate,
+        str(output_path),
+    ]
+    subprocess.run(command, check=True)
+    return len(all_files), len(chapters)
 
 
 def main() -> int:
@@ -54,38 +160,15 @@ def main() -> int:
         output_path = Path(args.output)
     else:
         output_dir = input_dir.parent / "final_audio" if input_dir.name == "intermediary_audio" else input_dir
-        output_dir.mkdir(parents=True, exist_ok=True)
         output_ext = "ogg" if args.format == "ogg" else "m4a"
         output_path = output_dir / f"{basename}_full.{output_ext}"
 
-    concat_list = Path(args.input_dir) / "concat_list.txt"
-    count = build_concat_list(args.input_dir, basename, str(concat_list))
-    print(f"Found {count} chunks")
-    print(f"Trimming last {TRIM_TAIL_SECONDS:.3f}s of each chunk")
-
-    if args.format == "ogg":
-        codec = "libopus"
-    else:
-        codec = "aac"
-
-    command = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        str(concat_list),
-        "-c:a",
-        codec,
-        "-b:a",
-        args.bitrate,
-        str(output_path),
-    ]
-    print("Running:", " ".join(command))
-    result = subprocess.run(command)
-    return result.returncode
+    try:
+        concatenate(input_dir, basename, output_path, fmt=args.format, bitrate=args.bitrate)
+    except subprocess.CalledProcessError as exc:
+        return exc.returncode or 1
+    print(f"Wrote {output_path}")
+    return 0
 
 
 if __name__ == "__main__":

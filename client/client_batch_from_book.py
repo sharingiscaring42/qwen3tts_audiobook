@@ -43,7 +43,7 @@ TARGET_SECONDS, CHARS_PER_SECOND, MAX_CHUNK_MULTIPLIER, BATCH_SIZE = card_defaul
 MAX_NEW_TOKENS = 2048
 # Defer long generations for retry in later batches
 RETRY_ON_LONG_AUDIO = True
-MAX_AUDIO_SECONDS = 90
+MAX_AUDIO_SECONDS = 120
 RETRY_MAX_NEW_TOKENS = 1500
 RETRY_BATCH_SIZE = 8
 
@@ -72,7 +72,21 @@ def main() -> int:
     parser.add_argument("--input", required=True)
     parser.add_argument("--start-chapter", type=int, default=1)
     parser.add_argument("--end-chapter", type=int)
+    parser.add_argument("--concat", action="store_true", help="After generating, fuse chunks into per-chapter files + a full .m4b with chapter markers")
+    parser.add_argument("--format", choices=["ogg", "m4a"], default="ogg", help="Per-chapter audio format when --concat (default: ogg)")
+    parser.add_argument("--bitrate", default="48k", help="Final audio bitrate when --concat (default: 48k)")
+    parser.add_argument("--speed", help="Also emit speed-adjusted copies of the final audio, e.g. 0.8 or 80%% (implies --concat)")
     args = parser.parse_args()
+
+    from audio_speed import parse_speed
+    speed_factor = None
+    if args.speed:
+        try:
+            speed_factor = parse_speed(args.speed)
+        except ValueError as exc:
+            print(f"ERROR: bad --speed: {exc}")
+            return 2
+    do_concat = args.concat or bool(speed_factor and speed_factor != 1.0)
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     book_name = Path(args.input).stem
@@ -160,9 +174,14 @@ def main() -> int:
             print(f"Selected chapters: {start_index}..{end_index} (total {len(selected)})")
 
             chunks = []
+            chapter_spans = []  # (chapter_index, title, start_idx, end_idx) 1-based inclusive
             for chapter in selected:
                 chapter_chunks = split_text(chapter["text"], TARGET_SECONDS, CHARS_PER_SECOND, MAX_CHUNK_MULTIPLIER)
+                if not chapter_chunks:
+                    continue
+                start_idx = len(chunks) + 1
                 chunks.extend(chapter_chunks)
+                chapter_spans.append((chapter["index"], chapter.get("title") or "", start_idx, len(chunks)))
 
             print(f"Split into {len(chunks)} chunk(s)")
 
@@ -178,25 +197,89 @@ def main() -> int:
             # Build (1-based index, text) for pending chunks only
             pending = [(i + 1, t) for i, t in enumerate(chunks) if (i + 1) not in done_set]
             if not pending:
-                print("All chunks already complete. Nothing to do.")
-                return 0
-            print(f"Generating {len(pending)} of {len(chunks)} chunk(s).")
+                print("All chunks already complete; skipping generation.")
+                if not do_concat:
+                    return 0
+            else:
+                print(f"Generating {len(pending)} of {len(chunks)} chunk(s).")
 
-            total_audio_seconds, total_processing_seconds = run_generation(
-                endpoint_url=ENDPOINT_URL,
-                pending=pending,
-                total_chunks=len(chunks),
-                ref_audio_base64=ref_audio_base64,
-                ref_text=ref_text,
-                language=LANGUAGE,
-                batch_size=BATCH_SIZE,
-                output_dir=intermediary_dir,
-                output_basename=output_basename,
-                max_new_tokens=MAX_NEW_TOKENS,
-                retry_on_long_audio=RETRY_ON_LONG_AUDIO,
-                max_audio_seconds=MAX_AUDIO_SECONDS,
-                retry_max_new_tokens=RETRY_MAX_NEW_TOKENS,
-            )
+                total_audio_seconds, total_processing_seconds = run_generation(
+                    endpoint_url=ENDPOINT_URL,
+                    pending=pending,
+                    total_chunks=len(chunks),
+                    ref_audio_base64=ref_audio_base64,
+                    ref_text=ref_text,
+                    language=LANGUAGE,
+                    batch_size=BATCH_SIZE,
+                    output_dir=intermediary_dir,
+                    output_basename=output_basename,
+                    max_new_tokens=MAX_NEW_TOKENS,
+                    retry_on_long_audio=RETRY_ON_LONG_AUDIO,
+                    max_audio_seconds=MAX_AUDIO_SECONDS,
+                    retry_max_new_tokens=RETRY_MAX_NEW_TOKENS,
+                    retry_batch_size=RETRY_BATCH_SIZE,
+                )
+
+            if do_concat:
+                import re
+                from book_audio_concat import concat_files, concat_with_chapters
+
+                produced_finals = []  # paths to speed-adjust afterwards
+
+                # Resolve chunk files per chapter (in order), for both outputs below.
+                chapter_groups = []  # (chapter_index, display_title, [wav paths])
+                for cidx, title, start_idx, end_idx in chapter_spans:
+                    files = [
+                        intermediary_dir / f"{output_basename}_{i}.wav"
+                        for i in range(start_idx, end_idx + 1)
+                    ]
+                    files = [f for f in files if f.exists()]
+                    display_title = title or f"Chapter {cidx}"
+                    chapter_groups.append((cidx, display_title, files))
+
+                # 1) One fused file per chapter (in the chosen --format).
+                print()
+                print("=" * 60)
+                print(f"Fusing one file per chapter ({len(chapter_groups)} chapter(s))...")
+                for cidx, title, files in chapter_groups:
+                    if not files:
+                        print(f"  Chapter {cidx:02d}: no chunks found, skipping.")
+                        continue
+                    slug = re.sub(r"[^a-zA-Z0-9]+", "_", title).strip("_")[:40]
+                    suffix = f"_{slug}" if slug else ""
+                    final_path = final_dir / f"{output_basename}_ch{cidx:02d}{suffix}.{args.format}"
+                    try:
+                        count = concat_files(files, final_path, fmt=args.format, bitrate=args.bitrate)
+                        print(f"  Chapter {cidx:02d}: {count} chunk(s) -> {final_path}")
+                        produced_finals.append(final_path)
+                    except Exception as exc:
+                        print(f"  Chapter {cidx:02d}: concat failed: {exc}")
+
+                # 2) One full audiobook file with embedded chapter markers (.m4b).
+                print("Building full audiobook with embedded chapter markers...")
+                full_path = final_dir / f"{output_basename}_full.m4b"
+                try:
+                    n_chunks, n_chapters = concat_with_chapters(
+                        [(title, files) for _, title, files in chapter_groups],
+                        full_path,
+                        bitrate=args.bitrate,
+                    )
+                    print(f"  Full book: {n_chunks} chunk(s), {n_chapters} chapter marker(s) -> {full_path}")
+                    produced_finals.append(full_path)
+                except Exception as exc:
+                    print(f"  Full audiobook concat failed: {exc}")
+
+                # 3) Optional speed-adjusted copies of every final file (pitch preserved).
+                if speed_factor and speed_factor != 1.0:
+                    from audio_speed import change_speed
+
+                    print(f"Applying speed {speed_factor:g}x to {len(produced_finals)} file(s) (pitch preserved)...")
+                    for path in produced_finals:
+                        try:
+                            slowed = change_speed(path, speed_factor, bitrate=args.bitrate)
+                            print(f"  {slowed}")
+                        except Exception as exc:
+                            print(f"  speed change failed for {path}: {exc}")
         finally:
             print("=" * 60)
             print("TOTAL SUMMARY")

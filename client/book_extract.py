@@ -33,6 +33,10 @@ def _flatten_toc(toc: List[Any]) -> List[Tuple[str, str]]:
     return entries
 
 
+def _href_without_fragment(href: str) -> str:
+    return href.split("#", 1)[0]
+
+
 def extract_epub(path: str) -> List[Dict[str, Any]]:
     from ebooklib import epub, ITEM_DOCUMENT
     from bs4 import BeautifulSoup
@@ -40,28 +44,68 @@ def extract_epub(path: str) -> List[Dict[str, Any]]:
     book = epub.read_epub(path)
     toc_entries = _flatten_toc(list(book.toc))
     chapters: List[Dict[str, Any]] = []
-    seen_hrefs = set()
 
     def html_to_text(content: bytes) -> str:
         soup = BeautifulSoup(content, "html.parser")
         return _normalize_text(soup.get_text(" "))
 
-    if toc_entries:
-        for index, (title, href) in enumerate(toc_entries, start=1):
-            if href in seen_hrefs:
-                continue
-            item = book.get_item_with_href(href)
-            if not item:
-                continue
-            seen_hrefs.add(href)
-            text = html_to_text(item.get_content())
-            chapters.append(_chapter_summary(index, title, text))
-    else:
+    def item_text(href: str) -> str:
+        item = book.get_item_with_href(href)
+        if not item:
+            return ""
+        return html_to_text(item.get_content())
+
+    def extract_all_documents() -> List[Dict[str, Any]]:
+        document_chapters = []
         items = list(book.get_items_of_type(ITEM_DOCUMENT))
         for index, item in enumerate(items, start=1):
             title = item.get_name() or f"Chapter {index}"
             text = html_to_text(item.get_content())
+            document_chapters.append(_chapter_summary(index, title, text))
+        return document_chapters
+
+    spine_hrefs: List[str] = []
+    for spine_entry in book.spine:
+        item_id = spine_entry[0] if isinstance(spine_entry, tuple) else spine_entry
+        item = book.get_item_with_id(item_id)
+        if item and item.get_type() == ITEM_DOCUMENT:
+            spine_hrefs.append(item.get_name())
+    spine_index = {href: index for index, href in enumerate(spine_hrefs)}
+
+    if toc_entries:
+        chapter_starts: List[Tuple[str, str]] = []
+        seen_hrefs = set()
+        for title, href in toc_entries:
+            href = _href_without_fragment(href)
+            if not href or href in seen_hrefs:
+                continue
+            if href not in spine_index and not book.get_item_with_href(href):
+                continue
+            seen_hrefs.add(href)
+            chapter_starts.append((title, href))
+
+        if not chapter_starts:
+            return extract_all_documents()
+
+        for index, (title, href) in enumerate(chapter_starts, start=1):
+            text_parts = []
+            start = spine_index.get(href)
+            if start is None:
+                text_parts.append(item_text(href))
+            else:
+                next_starts = [
+                    spine_index[next_href]
+                    for _, next_href in chapter_starts[index:]
+                    if next_href in spine_index and spine_index[next_href] > start
+                ]
+                end = min(next_starts) if next_starts else len(spine_hrefs)
+                for spine_href in spine_hrefs[start:end]:
+                    text_parts.append(item_text(spine_href))
+
+            text = " ".join(part for part in text_parts if part)
             chapters.append(_chapter_summary(index, title, text))
+    else:
+        chapters = extract_all_documents()
 
     return chapters
 

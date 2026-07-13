@@ -87,6 +87,10 @@ python client/client_editable.py
 .
 ├── server/modal_server.py          # Main Modal app with TTS service
 ├── server/download_model.py        # One-time model download script
+├── voicedesign/modal_server.py     # Modal app: VoiceDesign (voice from a text description)
+├── voicedesign/voice_design_core.py# Voice-design inference core
+├── voicedesign/download_model.py   # One-time VoiceDesign model download
+├── client/create_voice.py          # Design a voice → reusable ref/<name>/ profile
 ├── client/client.py                # CLI client (command-line arguments)
 ├── client/client_editable.py       # Editable client (edit in code)
 ├── client/client_batch_from_text.py# Batch client from text file
@@ -181,6 +185,28 @@ python client/book_extract.py --input "book.epub" --output-dir "output/book"
 python client/client_batch_from_book.py --input "path/to/book.epub" --start-chapter 1 --end-chapter 5
 ```
 
+### One-command generate → fuse → (optional) speed
+
+Both batch clients can run the whole pipeline in a single command:
+
+```bash
+# Text: generate chunks, fuse into one file, and emit an 80%-speed copy
+python client/client_batch_from_text.py \
+  --input input/txt/story.txt --narrator grandpa_joe \
+  --concat --speed 0.8
+# → output/text/story__grandpa_joe/final_audio/story_full.ogg (+ story_full_0_8x.ogg)
+
+# Book: per-chapter files + a full .m4b with embedded chapter markers
+python client/client_batch_from_book.py \
+  --input book.epub --start-chapter 1 --end-chapter 5 --concat
+# → output/book/<book>/final_audio/<book>_ch01_<title>.ogg …  and  <book>_full.m4b
+```
+
+- `--concat` fuses (0.1s tail-trim per chunk). `--format m4a` / `--bitrate` optional.
+- `--speed 0.8` (or `80%`) implies `--concat` and adds a pitch-preserved slowed copy
+  (uses `atempo`). Works standalone too: `python client/audio_speed.py file.ogg --speed 0.8`.
+- Re-running a fully-generated folder skips synthesis but still fuses + speed-adjusts.
+
 ### Web Workflow UI (Tabs for Text + Book)
 
 Run the website to control both workflows from one place:
@@ -194,8 +220,48 @@ Then open `http://localhost:7860`.
 What it includes:
 - `client_batch_from_text` tab: direct text or `.txt`, voice ref selection/upload, card defaults + override, generate/concat, play + download
 - `client_batch_from_book` tab: EPUB/PDF extract + chapter table, chapter range selection, generate/concat, play + download
+- `transcribe_audio (ASR)` tab: upload audio file(s), transcribe with Qwen3-ASR-1.7B, download `.txt` transcripts
 - Concat-only action for existing intermediary chunk folders
-- Saves outputs in project paths (`output/text/<name>/...`, `output/book/<book_name>/...`)
+- Saves outputs in project paths (`output/text/<name>/...`, `output/book/<book_name>/...`, `output/asr/<run>/...`)
+
+### Speech-to-Text (ASR, Qwen3-ASR-1.7B on Modal)
+
+One-time setup, then transcribe 30–60+ minute files (or batches) fast:
+
+```bash
+modal run asr/download_model.py            # download Qwen/Qwen3-ASR-1.7B to the shared Volume
+modal deploy asr/modal_asr_server.py       # deploys ONE web endpoint (...-api.modal.run)
+# put the printed URL in .env as ASR_ENDPOINT_URL, then:
+python asr/asr_client.py path/to/lecture.m4a --language Auto
+modal app stop qwen3-asr-A10               # when done
+```
+
+Long files are compressed locally to 16 kHz mono opus (~11 MB/hour) before upload,
+processed as an async job (server chunks at quiet boundaries + batches on the GPU),
+and polled until done — no HTTP timeout issues. Also available in the web UI.
+
+### Voice Design (create a voice from a text description)
+
+Design a brand-new narrator from a description instead of a reference clip
+(`Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`). Because each design call is stochastic,
+the pipeline is **design once → clone many**: `create_voice.py` designs the voice a
+single time and saves it as a normal `ref/<name>/` profile, which the batch clients
+then reuse so the voice stays consistent across a whole book.
+
+```bash
+modal run voicedesign/download_model.py       # one-time: download weights to the shared Volume
+modal deploy voicedesign/modal_server.py       # deploys generate + settings endpoints
+# put the printed generate URL in .env as DESIGN_ENDPOINT_URL, then:
+
+python client/create_voice.py --name grandpa_joe \
+  --instruct "A warm, elderly American man with a gentle, unhurried storytelling voice."
+
+# narrate a text file with the designed voice (folder = <txt_stem>__<narrator>):
+python client/client_batch_from_text.py --input input/txt/story.txt --narrator grandpa_joe
+# → output/text/story__grandpa_joe/
+
+modal app stop qwen3-tts-voice-design-A10      # when done
+```
 
 ### Concatenate + Compress Audio Output
 
