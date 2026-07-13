@@ -36,7 +36,7 @@ _env = load_env()
 CARD = "A10"
 USE_LOCAL = False
 
-NARRATOR = "anne"
+NARRATOR = "jeff_hays_0"
 REFERENCE_AUDIO_PATH = f"ref/{NARRATOR}/ref_audio.wav"
 REFERENCE_TEXT_PATH = f"ref/{NARRATOR}/ref_text.txt"
 NAME_FILE = "texte_fr_famille.txt"
@@ -64,9 +64,9 @@ MAX_AUDIO_SECONDS = 90
 RETRY_MAX_NEW_TOKENS = 1500
 RETRY_BATCH_SIZE = 8
 
-# Output directory and base filename
-OUTPUT_DIR = "output/texte_famille"
-OUTPUT_BASENAME = f"{NAME_FILE[:-4]}"
+# Output directory. Defaults to output/text/<txt_stem>__<narrator> so each run
+# is filed under both the source text name and the voice/narrator that read it.
+OUTPUT_BASE_DIR = "output/text"
 
 # ============================================
 # END CONFIG
@@ -79,23 +79,42 @@ def main() -> int:
     parser.add_argument("--narrator", help="Narrator name under ref/ (overrides NARRATOR)")
     parser.add_argument("--language", choices=list(CARD_SETTINGS["A10"]["LANG"].keys()) + ["Auto"], help="Language (overrides LANGUAGE)")
     parser.add_argument("--card", choices=list(CARD_SETTINGS.keys()), help="GPU card key (overrides CARD)")
-    parser.add_argument("--output-dir", dest="output_dir", help="Output directory (overrides OUTPUT_DIR)")
+    parser.add_argument("--output-dir", dest="output_dir", help="Output directory (default: output/text/<txt_stem>__<narrator>)")
+    parser.add_argument("--concat", action="store_true", help="After generating, fuse the chunks into one final audio file")
+    parser.add_argument("--format", choices=["ogg", "m4a"], default="ogg", help="Final audio format when --concat (default: ogg)")
+    parser.add_argument("--bitrate", default="48k", help="Final audio bitrate when --concat (default: 48k)")
+    parser.add_argument("--speed", help="Also emit a speed-adjusted copy of the final audio, e.g. 0.8 or 80%% (implies --concat)")
     args = parser.parse_args()
+
+    from audio_speed import parse_speed
+    speed_factor = None
+    if args.speed:
+        try:
+            speed_factor = parse_speed(args.speed)
+        except ValueError as exc:
+            print(f"ERROR: bad --speed: {exc}")
+            return 2
+    # --speed operates on the fused file, so it implies concat.
+    do_concat = args.concat or bool(speed_factor and speed_factor != 1.0)
 
     # Apply CLI overrides
     card = args.card or CARD
     language = args.language or LANGUAGE
     narrator = args.narrator or NARRATOR
     text_path_str = args.text_path or TEXT_PATH
-    output_dir_str = args.output_dir or OUTPUT_DIR
 
     target_seconds, chars_per_second, max_chunk_multiplier, batch_size = card_defaults(card, language)
 
     ref_audio_path = Path(f"ref/{narrator}/ref_audio.wav") if args.narrator else Path(REFERENCE_AUDIO_PATH)
     ref_text_path = Path(f"ref/{narrator}/ref_text.txt") if args.narrator else Path(REFERENCE_TEXT_PATH)
     text_path = Path(text_path_str)
-    output_dir = Path(output_dir_str)
     output_basename = text_path.stem
+
+    # Folder is named after both the source text file and the narrator/voice.
+    if args.output_dir:
+        output_dir = Path(args.output_dir)
+    else:
+        output_dir = Path(OUTPUT_BASE_DIR) / f"{text_path.stem}__{narrator}"
 
     endpoint_url = ENDPOINT_URL
     setting_url = SETTING_URL
@@ -185,26 +204,61 @@ def main() -> int:
             # Build (1-based index, text) for pending chunks only
             pending = [(i + 1, t) for i, t in enumerate(chunks) if (i + 1) not in done_set]
             if not pending:
-                print("All chunks already complete. Nothing to do.")
-                return 0
-            print(f"Generating {len(pending)} of {len(chunks)} chunk(s).")
-            print()
+                print("All chunks already complete; skipping generation.")
+                if not do_concat:
+                    return 0
+            else:
+                print(f"Generating {len(pending)} of {len(chunks)} chunk(s).")
+                print()
 
-            total_audio_seconds, total_processing_seconds = run_generation(
-                endpoint_url=endpoint_url,
-                pending=pending,
-                total_chunks=len(chunks),
-                ref_audio_base64=ref_audio_base64,
-                ref_text=ref_text,
-                language=language,
-                batch_size=batch_size,
-                output_dir=output_dir,
-                output_basename=output_basename,
-                max_new_tokens=MAX_NEW_TOKENS,
-                retry_on_long_audio=RETRY_ON_LONG_AUDIO,
-                max_audio_seconds=MAX_AUDIO_SECONDS,
-                retry_max_new_tokens=RETRY_MAX_NEW_TOKENS,
-            )
+                total_audio_seconds, total_processing_seconds = run_generation(
+                    endpoint_url=endpoint_url,
+                    pending=pending,
+                    total_chunks=len(chunks),
+                    ref_audio_base64=ref_audio_base64,
+                    ref_text=ref_text,
+                    language=language,
+                    batch_size=batch_size,
+                    output_dir=output_dir,
+                    output_basename=output_basename,
+                    max_new_tokens=MAX_NEW_TOKENS,
+                    retry_on_long_audio=RETRY_ON_LONG_AUDIO,
+                    max_audio_seconds=MAX_AUDIO_SECONDS,
+                    retry_max_new_tokens=RETRY_MAX_NEW_TOKENS,
+                    retry_batch_size=RETRY_BATCH_SIZE,
+                )
+
+            if do_concat:
+                from book_audio_concat import concatenate
+
+                print()
+                print("=" * 60)
+                print("Fusing chunks into final audio...")
+                final_dir = output_dir / "final_audio"
+                final_path = final_dir / f"{output_basename}_full.{args.format}"
+                try:
+                    count = concatenate(
+                        output_dir,
+                        output_basename,
+                        final_path,
+                        fmt=args.format,
+                        bitrate=args.bitrate,
+                    )
+                    print(f"Final audio ({count} chunks fused): {final_path}")
+                except Exception as exc:
+                    print(f"ERROR: concat failed: {exc}")
+                    print(f"Chunks are still available in: {output_dir}")
+                    final_path = None
+
+                if final_path and speed_factor and speed_factor != 1.0:
+                    from audio_speed import change_speed
+
+                    print(f"Applying speed {speed_factor:g}x (pitch preserved)...")
+                    try:
+                        slowed = change_speed(final_path, speed_factor, bitrate=args.bitrate)
+                        print(f"Speed-adjusted audio: {slowed}")
+                    except Exception as exc:
+                        print(f"ERROR: speed change failed: {exc}")
         finally:
             print("=" * 60)
             print("TOTAL SUMMARY")
