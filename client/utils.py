@@ -9,6 +9,15 @@ from pathlib import Path
 import requests
 
 
+TRANSIENT_HTTP_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+INITIAL_RETRY_DELAY_SECONDS = 30.0
+MAX_RETRY_DELAY_SECONDS = 300.0
+
+
+class BatchOutOfMemory(RuntimeError):
+    pass
+
+
 # ---------------------------------------------------------------------------
 # GPU card settings
 # ---------------------------------------------------------------------------
@@ -151,6 +160,38 @@ def clone_voice_chunk(endpoint_url: str, payload: dict) -> dict:
     return result
 
 
+def clone_voice_chunk_with_retries(endpoint_url: str, payload: dict) -> dict:
+    """POST a generation payload, retrying transient failures indefinitely."""
+    attempt = 1
+    delay_seconds = INITIAL_RETRY_DELAY_SECONDS
+
+    while True:
+        try:
+            return clone_voice_chunk(endpoint_url, payload)
+        except requests.exceptions.Timeout:
+            reason = "request timed out"
+        except requests.exceptions.ConnectionError as exc:
+            reason = f"connection error: {exc}"
+        except requests.exceptions.HTTPError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            response_text = exc.response.text if exc.response is not None else str(exc)
+            if "CUDA out of memory" in response_text:
+                raise BatchOutOfMemory(response_text) from exc
+            if status_code not in TRANSIENT_HTTP_STATUS_CODES:
+                raise
+            reason = f"transient HTTP {status_code}: {response_text}"
+        except requests.exceptions.RequestException:
+            raise
+
+        print(
+            f"WARNING: Batch request failed on attempt {attempt}: {reason}. "
+            f"Retrying in {delay_seconds:.0f}s."
+        )
+        time.sleep(delay_seconds)
+        attempt += 1
+        delay_seconds = min(delay_seconds * 2, MAX_RETRY_DELAY_SECONDS)
+
+
 # ---------------------------------------------------------------------------
 # Logging helpers
 # ---------------------------------------------------------------------------
@@ -190,6 +231,7 @@ def run_generation(
     retry_on_long_audio: bool = True,
     max_audio_seconds: float = 90.0,
     retry_max_new_tokens: int = 1500,
+    retry_batch_size: int = 8,
 ) -> tuple[float, float]:
     """Run batched TTS generation for pending (index, text) pairs.
 
@@ -229,13 +271,17 @@ def run_generation(
         }
 
         try:
-            result = clone_voice_chunk(endpoint_url, payload)
-        except requests.exceptions.Timeout:
-            print("ERROR: Request timed out.")
-            raise SystemExit(1)
-        except requests.exceptions.ConnectionError:
-            print(f"ERROR: Cannot connect to endpoint: {endpoint_url}")
-            raise SystemExit(1)
+            result = clone_voice_chunk_with_retries(endpoint_url, payload)
+        except BatchOutOfMemory as exc:
+            if len(batch) <= 1:
+                print(f"ERROR: Single chunk still caused CUDA OOM: {exc}")
+                raise SystemExit(1)
+            midpoint = len(batch) // 2
+            print(
+                f"WARNING: Batch size {len(batch)} caused CUDA OOM. "
+                f"Splitting into {midpoint} and {len(batch) - midpoint}."
+            )
+            return _process_batch(batch[:midpoint], is_final) + _process_batch(batch[midpoint:], is_final)
         except requests.exceptions.HTTPError as e:
             print(f"ERROR: Server error: {e.response.status_code}")
             print(f"Response: {e.response.text}")
@@ -300,20 +346,16 @@ def run_generation(
             )
         return batch_audio_used
 
-    batches = list(_batches(pending, batch_size))
-    last_batch: list[tuple[int, str]] = []
-    if batches:
-        last_batch = batches.pop()
-
-    for batch in batches:
+    for batch in _batches(pending, batch_size):
         print("-" * 60)
         total_audio_seconds += _process_batch(batch, is_final=False)
 
-    if last_batch or retry_queue:
-        combined = last_batch + retry_queue
+    if retry_queue:
+        print("=" * 60)
+        print(f"Processing {len(retry_queue)} deferred retry chunk(s)")
+    for batch in _batches(retry_queue, retry_batch_size):
         print("-" * 60)
-        if retry_queue:
-            print("Last batch includes deferred retries")
-        total_audio_seconds += _process_batch(combined, is_final=True)
+        print("Deferred retry batch")
+        total_audio_seconds += _process_batch(batch, is_final=True)
 
     return total_audio_seconds, total_processing_seconds
