@@ -34,3 +34,4 @@ Thumbs.db
 *.swo
 *~
 models/
+**/concat_list.txt
