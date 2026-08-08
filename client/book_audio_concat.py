@@ -34,11 +34,47 @@ def write_concat_list(files, list_path) -> int:
     return len(files)
 
 
+def _numeric_suffix(p: Path) -> int:
+    """Return the trailing numeric chunk index from a filename like ``name_3.wav``."""
+    last = p.stem.rsplit("_", 1)[-1]
+    return int(last) if last.isdigit() else 0
+
+
 def build_concat_list(input_dir: str, basename: str, output_path: str) -> int:
-    files = sorted(
-        Path(input_dir).glob(f"{basename}_*.wav"),
-        key=lambda p: int(p.stem.split("_")[-1]),
-    )
+    d = Path(input_dir)
+
+    # 1. Try the exact basename prefix the caller asked for.
+    files = sorted(d.glob(f"{basename}_*.wav"), key=_numeric_suffix)
+
+    # 2. Fallback: grab every WAV with a numeric _N suffix (covers mismatched
+    #    basename, e.g. text file stem ≠ directory name).
+    if not files:
+        files = sorted(
+            [p for p in d.glob("*.wav") if p.stem.rsplit("_", 1)[-1].isdigit()],
+            key=_numeric_suffix,
+        )
+        if files:
+            found_prefix = files[0].stem.rsplit("_", 1)[0]
+            print(
+                f"WARNING: No WAV files matching '{basename}_*.wav' in {d}\n"
+                f"         Found {len(files)} WAV file(s) with prefix '{found_prefix}' — using those."
+            )
+
+    # 3. Last resort: any WAV at all (unnumbered single-chunk runs, etc.).
+    if not files:
+        files = sorted(d.glob("*.wav"), key=lambda p: p.name)
+        if files:
+            print(
+                f"WARNING: No numbered WAV files in {d}\n"
+                f"         Found {len(files)} WAV file(s) — concatenating in name order."
+            )
+
+    if not files:
+        raise FileNotFoundError(
+            f"No WAV files found in {d}\n"
+            f"  Tried: '{basename}_*.wav', then '*_<N>.wav', then '*.wav'."
+        )
+
     return write_concat_list(files, output_path)
 
 
