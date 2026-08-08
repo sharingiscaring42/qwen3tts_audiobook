@@ -241,6 +241,7 @@ def main() -> int:
                 print()
                 print("=" * 60)
                 print(f"Fusing one file per chapter ({len(chapter_groups)} chapter(s))...")
+                chapters_skipped = 0
                 for cidx, title, files in chapter_groups:
                     if not files:
                         print(f"  Chapter {cidx:02d}: no chunks found, skipping.")
@@ -248,26 +249,36 @@ def main() -> int:
                     slug = re.sub(r"[^a-zA-Z0-9]+", "_", title).strip("_")[:40]
                     suffix = f"_{slug}" if slug else ""
                     final_path = final_dir / f"{output_basename}_ch{cidx:02d}{suffix}.{args.format}"
+                    if final_path.exists():
+                        chapters_skipped += 1
+                        produced_finals.append(final_path)
+                        continue
                     try:
                         count = concat_files(files, final_path, fmt=args.format, bitrate=args.bitrate)
                         print(f"  Chapter {cidx:02d}: {count} chunk(s) -> {final_path}")
                         produced_finals.append(final_path)
                     except Exception as exc:
                         print(f"  Chapter {cidx:02d}: concat failed: {exc}")
+                if chapters_skipped:
+                    print(f"  ({chapters_skipped} chapter(s) already fused, skipped.)")
 
                 # 2) One full audiobook file with embedded chapter markers (.m4b).
-                print("Building full audiobook with embedded chapter markers...")
                 full_path = final_dir / f"{output_basename}_full.m4b"
-                try:
-                    n_chunks, n_chapters = concat_with_chapters(
-                        [(title, files) for _, title, files in chapter_groups],
-                        full_path,
-                        bitrate=args.bitrate,
-                    )
-                    print(f"  Full book: {n_chunks} chunk(s), {n_chapters} chapter marker(s) -> {full_path}")
+                if full_path.exists():
+                    print(f"Full audiobook already exists, skipping: {full_path}")
                     produced_finals.append(full_path)
-                except Exception as exc:
-                    print(f"  Full audiobook concat failed: {exc}")
+                else:
+                    print("Building full audiobook with embedded chapter markers...")
+                    try:
+                        n_chunks, n_chapters = concat_with_chapters(
+                            [(title, files) for _, title, files in chapter_groups],
+                            full_path,
+                            bitrate=args.bitrate,
+                        )
+                        print(f"  Full book: {n_chunks} chunk(s), {n_chapters} chapter marker(s) -> {full_path}")
+                        produced_finals.append(full_path)
+                    except Exception as exc:
+                        print(f"  Full audiobook concat failed: {exc}")
 
                 # 3) Optional speed-adjusted copies of every final file (pitch preserved).
                 if speed_factor and speed_factor != 1.0:
